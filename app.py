@@ -1087,6 +1087,10 @@ def health():
 def home():
     return {"msg": "SurgePath API running"}
 
+@app.get("/ping")
+def ping():
+    return "pong"
+
 # ── ENTRY POINT ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
