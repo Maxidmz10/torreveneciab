@@ -52,7 +52,7 @@ def after_request(response):
 # ── DATABASE HELPERS ──────────────────────────────────────────────────────────
 def get_db():
     if "db" not in g:
-        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
@@ -1083,16 +1083,12 @@ def health():
         pass
     return ok({"status": "ok" if db_ok else "degraded", "db": db_ok, "version": "1.0.0"})
 
-@app.get("/")
-def home():
-    return {"msg": "SurgePath API running"}
-
-@app.get("/ping")
-def ping():
-    return "pong"
 
 # ── ENTRY POINT ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
-    print(f"🔥 RUNNING ON PORT: {port}")
-    app.run(host="0.0.0.0", port=port)
+    if not os.path.exists(DB_PATH):
+        import subprocess, sys
+        subprocess.run([sys.executable, "db_init.py"], check=True)
+
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
