@@ -1083,6 +1083,9 @@ def health():
         pass
     return ok({"status": "ok" if db_ok else "degraded", "db": db_ok, "version": "1.0.0"})
 
+@app.get("/")
+def home():
+    return {"msg": "SurgePath API running"}
 
 # ── ENTRY POINT ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
