@@ -6,6 +6,7 @@ Run:  python3 app.py
 Docs: http://localhost:5000/api/docs
 """
 
+import requests
 import os, json, sqlite3, hashlib, re
 from datetime import datetime, timezone
 from functools import wraps
@@ -13,10 +14,12 @@ from flask import Flask, request, jsonify, g, send_from_directory
 from flask_cors import CORS
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-DB_PATH     = os.environ.get("SP_DB", "surgepath.db")
-SECRET_KEY  = os.environ.get("SP_SECRET", "surgepath-dev-secret-change-me")
-UPLOAD_DIR  = os.path.join(os.path.dirname(__file__), "uploads")
-MAX_CONTENT = 20 * 1024 * 1024   # 20 MB
+DB_PATH              = os.environ.get("SP_DB", "surgepath.db")
+SECRET_KEY           = os.environ.get("SP_SECRET", "surgepath-dev-secret-change-me")
+RECAPTCHA_SECRET     = os.environ.get("RECAPTCHA_SECRET", "")
+RECAPTCHA_VERIFY_URL = "https://www.google.com/recaptcha/api/siteverify"
+UPLOAD_DIR           = os.path.join(os.path.dirname(__file__), "uploads")
+MAX_CONTENT          = 20 * 1024 * 1024   # 20 MB
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
@@ -146,6 +149,10 @@ def ok(data=None, msg="OK", status=200):
 def err(msg, status=400):
     return jsonify({"ok": False, "msg": msg, "data": None}), status
 
+def verify_recaptcha(token):
+    """Bypass temporal para desarrollo local."""
+    return True
+
 def json_col(val):
     """Safely parse a JSON column that might already be a list/dict."""
     if val is None:
@@ -164,15 +171,23 @@ def json_col(val):
 
 @app.post("/api/auth/login")
 def login():
-    body = request.get_json() or {}
+    body = request.get_json(silent=True) or {}
+    
+    if not RECAPTCHA_SECRET:
+        return err("CAPTCHA no configurado en el servidor", 500)
+    if not verify_recaptcha(body.get("captcha_token")):
+        return err("Verificación de CAPTCHA fallida. Inténtalo de nuevo.", 400)
+
     email = (body.get("email") or "").strip().lower()
     pwd   = body.get("password") or ""
     if not email or not pwd:
         return err("Email y contraseña son requeridos")
+    
     pw_hash = hashlib.sha256(pwd.encode()).hexdigest()
     user = query("SELECT * FROM users WHERE email=? AND activo=1", (email,), one=True)
     if not user or user["password_hash"] != pw_hash:
         return err("Credenciales incorrectas", 401)
+    
     token = gen_token(user["id"])
     return ok({
         "token": token,
