@@ -7,19 +7,17 @@ Docs: http://localhost:5000/api/docs
 """
 
 import requests
-import os, json, sqlite3, hashlib, re
+import os, json, sqlite3, hashlib, re, uuid
 from datetime import datetime, timezone
 from functools import wraps
 from flask import Flask, request, jsonify, g, send_from_directory
 from flask_cors import CORS
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-DB_PATH              = os.environ.get("SP_DB", "surgepath.db")
-SECRET_KEY           = os.environ.get("SP_SECRET", "surgepath-dev-secret-change-me")
-RECAPTCHA_SECRET     = os.environ.get("RECAPTCHA_SECRET", "")
-RECAPTCHA_VERIFY_URL = "https://www.google.com/recaptcha/api/siteverify"
-UPLOAD_DIR           = os.path.join(os.path.dirname(__file__), "uploads")
-MAX_CONTENT          = 20 * 1024 * 1024   # 20 MB
+DB_PATH     = os.environ.get("SP_DB", "surgepath.db")
+SECRET_KEY  = os.environ.get("SP_SECRET", "surgepath-dev-secret-change-me")
+UPLOAD_DIR  = os.environ.get("SP_UPLOADS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads"))
+MAX_CONTENT = 20 * 1024 * 1024   # 20 MB
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
@@ -79,6 +77,86 @@ def execute(sql, params=()):
     db.commit()
     return cur.lastrowid, cur.rowcount
 
+
+# ── AUDITORÍA ────────────────────────────────────────────────────────────────
+# Tablas de solo inserción (se crean solas al primer request; no hace falta correr db_init.py,
+# que BORRA la base de datos existente).
+RECAPTCHA_SECRET = os.environ.get("SP_RECAPTCHA_SECRET", "")
+RECAPTCHA_URL    = "https://www.google.com/recaptcha/api/siteverify"
+
+AUDIT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS auditoria_verificaciones (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    usuario_decl TEXT,
+    ip           TEXT,
+    user_agent   TEXT,
+    tipo_evento  TEXT NOT NULL DEFAULT 'puzzle',
+    puzzle       TEXT NOT NULL CHECK(puzzle IN ('texto','deslizante','ordenar','imagenes','desconocido')),
+    resultado    TEXT NOT NULL CHECK(resultado IN ('resuelto','fallido','expirado','bloqueado','alternativa','regenerado')),
+    modo         TEXT CHECK(modo IN ('main','alt')),
+    intentos     INTEGER,
+    duracion_ms  INTEGER,
+    pagina       TEXT,
+    paciente_id  INTEGER,
+    cliente_ts   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audv_fecha ON auditoria_verificaciones(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audv_user  ON auditoria_verificaciones(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS auditoria_login (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    email             TEXT,
+    user_id           INTEGER,
+    ip                TEXT,
+    user_agent        TEXT,
+    captcha_resultado TEXT NOT NULL CHECK(captcha_resultado IN ('aprobado','rechazado','omitido','error')),
+    captcha_detalle   TEXT,
+    resultado         TEXT NOT NULL CHECK(resultado IN ('exitoso','credenciales','captcha','error'))
+);
+CREATE INDEX IF NOT EXISTS idx_audl_fecha ON auditoria_login(created_at DESC);
+"""
+_audit_ready = False
+
+@app.before_request
+def _ensure_audit_tables():
+    global _audit_ready
+    if not _audit_ready:
+        db = get_db()
+        db.executescript(AUDIT_SCHEMA)
+        db.commit()
+        _audit_ready = True
+
+def client_ip():
+    # Detrás del proxy (Render) la IP real viene en X-Forwarded-For
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() or request.remote_addr or "")[:64]
+
+def verificar_recaptcha(token):
+    """→ (resultado, detalle). resultado: aprobado | rechazado | omitido | error"""
+    if not RECAPTCHA_SECRET:
+        return "omitido", "SP_RECAPTCHA_SECRET no configurada: reCAPTCHA NO se está validando"
+    if not token:
+        return "rechazado", "sin token"
+    try:
+        r = requests.post(RECAPTCHA_URL, data={"secret": RECAPTCHA_SECRET, "response": token,
+                                               "remoteip": client_ip()}, timeout=5).json()
+    except Exception as e:
+        return "error", str(e)[:200]
+    if r.get("success"):
+        return "aprobado", ""
+    return "rechazado", ",".join(r.get("error-codes", []))[:200]
+
+def log_login(email, user_id, captcha, detalle, resultado):
+    try:
+        execute("""INSERT INTO auditoria_login (email,user_id,ip,user_agent,captcha_resultado,captcha_detalle,resultado)
+                   VALUES (?,?,?,?,?,?,?)""",
+                ((email or "")[:120], user_id, client_ip(), request.headers.get("User-Agent", "")[:200],
+                 captcha, detalle, resultado))
+    except Exception as e:
+        print(f"[AUDIT] no se pudo registrar login: {e}")   # la auditoría nunca debe tumbar el login
 
 # ── AUTH (simple token via Authorization header) ──────────────────────────────
 import jwt as pyjwt
@@ -149,10 +227,6 @@ def ok(data=None, msg="OK", status=200):
 def err(msg, status=400):
     return jsonify({"ok": False, "msg": msg, "data": None}), status
 
-def verify_recaptcha(token):
-    """Bypass temporal para desarrollo local."""
-    return True
-
 def json_col(val):
     """Safely parse a JSON column that might already be a list/dict."""
     if val is None:
@@ -172,22 +246,25 @@ def json_col(val):
 @app.post("/api/auth/login")
 def login():
     body = request.get_json(silent=True) or {}
-    
-    if not RECAPTCHA_SECRET:
-        return err("CAPTCHA no configurado en el servidor", 500)
-    if not verify_recaptcha(body.get("captcha_token")):
-        return err("Verificación de CAPTCHA fallida. Inténtalo de nuevo.", 400)
-
     email = (body.get("email") or "").strip().lower()
     pwd   = body.get("password") or ""
     if not email or not pwd:
         return err("Email y contraseña son requeridos")
-    
+
+    captcha, detalle = verificar_recaptcha(body.get("captcha_token"))
+    if captcha == "rechazado":
+        log_login(email, None, captcha, detalle, "captcha")
+        return err("Por favor, verifica que no eres un robot.", 400)
+    if captcha == "error":
+        log_login(email, None, captcha, detalle, "error")
+        return err("No se pudo verificar el reCAPTCHA. Intenta de nuevo.", 503)
+
     pw_hash = hashlib.sha256(pwd.encode()).hexdigest()
     user = query("SELECT * FROM users WHERE email=? AND activo=1", (email,), one=True)
     if not user or user["password_hash"] != pw_hash:
+        log_login(email, user["id"] if user else None, captcha, detalle, "credenciales")
         return err("Credenciales incorrectas", 401)
-    
+    log_login(email, user["id"], captcha, detalle, "exitoso")
     token = gen_token(user["id"])
     return ok({
         "token": token,
@@ -439,23 +516,33 @@ def create_estudio(pid):
           int(b.get("requerido",1)), b.get("fecha_limite"), g.current_user["id"]))
     return ok(query("SELECT * FROM estudios WHERE id=?", (eid,), one=True), status=201)
 
+UPLOAD_EXT = {"pdf", "jpg", "jpeg", "png", "webp"}
+
 @app.post("/api/pacientes/<int:pid>/estudios/<int:eid>/upload")
 @auth_required
 def upload_estudio(pid, eid):
+    est = query("SELECT id FROM estudios WHERE id=? AND paciente_id=?", (eid, pid), one=True)
+    if not est:
+        return err("Estudio no encontrado para este paciente", 404)
     if "file" not in request.files:
         return err("No se encontró archivo")
     f = request.files["file"]
     if not f.filename:
         return err("Nombre de archivo vacío")
-    safe = re.sub(r"[^\w.\-]", "_", f.filename)
-    dest = os.path.join(UPLOAD_DIR, safe)
-    f.save(dest)
+    ext = f.filename.rsplit(".", 1)[-1].lower() if "." in f.filename else ""
+    if ext not in UPLOAD_EXT:
+        return err("Formato no permitido. Usa PDF, JPG, PNG o WEBP.", 415)
+    # Nombre único: evita que dos pacientes con "resultado.pdf" se sobrescriban
+    safe = f"{pid}_{eid}_{uuid.uuid4().hex[:8]}_" + re.sub(r"[^\w.\-]", "_", f.filename)[-80:]
+    f.save(os.path.join(UPLOAD_DIR, safe))
+    flag = request.form.get("resultado_flag")
+    if flag not in ("normal", "anormal", "critico"):
+        flag = None
     execute("""UPDATE estudios SET archivo_nombre=?, archivo_path=?, fecha_carga=?,
                resultado_flag=?, nota=?, cargado_por=? WHERE id=? AND paciente_id=?""",
-            (safe, f"uploads/{safe}", datetime.now().isoformat()[:10],
-             request.form.get("resultado_flag"), request.form.get("nota"),
-             g.current_user["id"], eid, pid))
-    return ok({"archivo": safe})
+            (f.filename[:120], f"uploads/{safe}", datetime.now().isoformat()[:10],
+             flag, request.form.get("nota"), g.current_user["id"], eid, pid))
+    return ok({"archivo": f.filename, "archivo_path": f"uploads/{safe}"})
 
 @app.get("/api/uploads/<path:filename>")
 @auth_required
@@ -1085,6 +1172,91 @@ def api_docs():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# AUDITORÍA  (puzzles e inicios de sesión)
+# ══════════════════════════════════════════════════════════════════════════════
+PUZZLES    = {"texto", "deslizante", "ordenar", "imagenes", "desconocido"}
+RESULTADOS = {"resuelto", "fallido", "expirado", "bloqueado", "alternativa", "regenerado"}
+
+def _int(v, lo=0, hi=10**9):
+    try: return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError): return None
+
+@app.post("/api/auditoria/verificaciones")
+@auth_required
+def post_verificaciones():
+    """Recibe eventos de puzzles. Usuario, IP y hora los pone el SERVIDOR; lo declarado por el navegador es informativo."""
+    eventos = (request.get_json(silent=True) or {}).get("eventos")
+    if not isinstance(eventos, list) or not eventos or len(eventos) > 50:
+        return err("Se esperan entre 1 y 50 eventos", 422)
+    uid = g.current_user["id"]
+    recientes = query("SELECT COUNT(*) n FROM auditoria_verificaciones WHERE user_id=? AND created_at > datetime('now','-1 minute')",
+                      (uid,), one=True)["n"]
+    if recientes + len(eventos) > 300:
+        return err("Demasiados eventos de auditoría", 429)
+    filas = []
+    for e in eventos:
+        if not isinstance(e, dict) or e.get("puzzle") not in PUZZLES or e.get("resultado") not in RESULTADOS:
+            return err("Evento inválido (puzzle/resultado)", 422)
+        modo = e.get("modo") if e.get("modo") in ("main", "alt") else None
+        filas.append((uid, str(e.get("usuario") or "")[:120], client_ip(), request.headers.get("User-Agent", "")[:200],
+                      "puzzle", e["puzzle"], e["resultado"], modo, _int(e.get("intentos"), 0, 99),
+                      _int(e.get("duracion_ms"), 0, 3_600_000), str(e.get("pagina") or "")[:80],
+                      _int(e.get("paciente_id")), str(e.get("cliente_ts") or "")[:40]))
+    db = get_db()
+    db.executemany("""INSERT INTO auditoria_verificaciones
+        (user_id,usuario_decl,ip,user_agent,tipo_evento,puzzle,resultado,modo,intentos,duracion_ms,pagina,paciente_id,cliente_ts)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", filas)
+    db.commit()
+    return ok({"guardados": len(filas)}, status=201)
+
+def _paginar():
+    return max(1, _int(request.args.get("pagina", 1)) or 1), min(100, _int(request.args.get("limite", 25), 1, 100) or 25)
+
+def _rango(col):
+    w, p = [], []
+    if request.args.get("desde"): w.append(f"date({col}) >= date(?)"); p.append(request.args["desde"])
+    if request.args.get("hasta"): w.append(f"date({col}) <= date(?)"); p.append(request.args["hasta"])
+    return w, p
+
+@app.get("/api/auditoria/verificaciones")
+@role_required("admin")
+def get_verificaciones():
+    pagina, limite = _paginar()
+    w, p = _rango("a.created_at")
+    if request.args.get("puzzle"):    w.append("a.puzzle=?");    p.append(request.args["puzzle"])
+    if request.args.get("resultado"): w.append("a.resultado=?"); p.append(request.args["resultado"])
+    where = ("WHERE " + " AND ".join(w)) if w else ""
+    r = query(f"""SELECT COUNT(*) total,
+        SUM(resultado='resuelto') ok, SUM(resultado IN ('fallido','bloqueado')) mal,
+        AVG(CASE WHEN resultado='resuelto' THEN intentos END) prom
+        FROM auditoria_verificaciones a {where}""", p, one=True)
+    ok_n, mal_n = r["ok"] or 0, r["mal"] or 0
+    items = query(f"""SELECT a.id, a.created_at, u.nombre usuario_nombre, a.usuario_decl, a.ip, a.puzzle, a.resultado,
+        a.modo, a.intentos, a.duracion_ms, a.pagina, a.paciente_id, a.cliente_ts
+        FROM auditoria_verificaciones a JOIN users u ON u.id=a.user_id {where}
+        ORDER BY a.created_at DESC, a.id DESC LIMIT ? OFFSET ?""", p + [limite, (pagina - 1) * limite])
+    return ok({"items": items, "total": r["total"], "pagina": pagina, "limite": limite, "resumen": {
+        "total": r["total"], "fallidos": mal_n,
+        "tasa_exito": round(ok_n / (ok_n + mal_n) * 100) if ok_n + mal_n else None,
+        "intentos_promedio": round(r["prom"], 1) if r["prom"] is not None else None}})
+
+@app.get("/api/auditoria/login")
+@role_required("admin")
+def get_auditoria_login():
+    pagina, limite = _paginar()
+    w, p = _rango("created_at")
+    if request.args.get("resultado"): w.append("resultado=?"); p.append(request.args["resultado"])
+    where = ("WHERE " + " AND ".join(w)) if w else ""
+    r = query(f"""SELECT COUNT(*) total, SUM(resultado='exitoso') exitosos, SUM(resultado='captcha') captcha,
+        SUM(resultado='credenciales') cred, SUM(captcha_resultado='omitido') omitidos FROM auditoria_login {where}""", p, one=True)
+    items = query(f"""SELECT id, created_at, email, user_id, ip, captcha_resultado, captcha_detalle, resultado
+        FROM auditoria_login {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""", p + [limite, (pagina - 1) * limite])
+    return ok({"items": items, "total": r["total"], "pagina": pagina, "limite": limite, "resumen": {
+        "total": r["total"], "exitosos": r["exitosos"] or 0, "captcha_rechazados": r["captcha"] or 0,
+        "credenciales_invalidas": r["cred"] or 0, "captcha_omitido": r["omitidos"] or 0}})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # HEALTH CHECK
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1097,7 +1269,6 @@ def health():
     except Exception:
         pass
     return ok({"status": "ok" if db_ok else "degraded", "db": db_ok, "version": "1.0.0"})
-
 
 # ── ENTRY POINT ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
